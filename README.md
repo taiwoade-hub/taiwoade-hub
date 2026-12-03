@@ -196,9 +196,9 @@ profile:
 
 <div align="center">
 
-<!-- DARK CLEAN CONTRIBUTION MATRIX & WEEKLY CADENCE (AUTO-SYNCED VIA GITHUB ACTIONS) -->
+<!-- DARK CLEAN CONTRIBUTION MATRIX WITH MONOCHROME CAR DISPATCH (AUTO-SYNCED VIA GITHUB ACTIONS) -->
 <a href="https://github.com/taiwoade-hub">
-  <img src="https://raw.githubusercontent.com/taiwoade-hub/taiwoade-hub/output/contribution-matrix.svg" width="100%" alt="GitHub 52-Week Contribution Matrix and Weekly Cadence" />
+  <img src="https://raw.githubusercontent.com/taiwoade-hub/taiwoade-hub/output/contribution-dispatch.svg" width="100%" alt="GitHub 52-Week Contribution Matrix with Monochrome Car Dispatch" />
 </a>
 
 <br /><br />

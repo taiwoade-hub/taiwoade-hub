@@ -518,7 +518,7 @@ def build_contribution_matrix_svg(user: dict) -> str:
 
   <defs>
     <clipPath id="grid-clip">
-      <rect x="{grid_x - 8}" y="{grid_y - 8}" width="{grid_w + 16}" height="{grid_h + 16}" rx="4" />
+      <rect x="{grid_x - 8}" y="{grid_y - 10}" width="{grid_w + 18}" height="{grid_h + 20}" rx="4" />
     </clipPath>
   </defs>
 
@@ -551,29 +551,35 @@ def build_contribution_matrix_svg(user: dict) -> str:
 
   <!-- Clipped route track & monochrome top-down car collecting contributions -->
   <g clip-path="url(#grid-clip)">
-    <!-- Subtle dashed dispatch route revealed behind the car -->
-    <path d="{route_path_d}" fill="none" stroke="#3F3F46" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" class="route-track" />
+    <!-- Crisp dispatch route revealed cleanly behind the car -->
+    <path d="{route_path_d}" fill="none" stroke="#52525B" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" class="route-track" />
 
-    <!-- Minimal flat monochrome top-down sedan centered at (0, 0), facing +X -->
+    <!-- Sleek flat monochrome top-down sedan centered at (0, 0), facing +X -->
     <g class="car-unit">
-      <!-- Subtle flat forward headlight cone (zero gradient, zero neon) -->
-      <polygon points="8.5,-2.6 20.5,-5.8 20.5,5.8 8.5,2.6" fill="#FAFAFA" fill-opacity="0.10" />
+      <!-- Twin flat forward headlight cones (zero gradient, zero neon) -->
+      <polygon points="10.0,-3.4 25.0,-6.4 25.0,-0.8 10.0,-1.5" fill="#FAFAFA" fill-opacity="0.14" />
+      <polygon points="10.0,1.5 25.0,0.8 25.0,6.4 10.0,3.4" fill="#FAFAFA" fill-opacity="0.14" />
+      <!-- Subtle top-down wheel edges -->
+      <rect x="4.0" y="-5.8" width="3.4" height="1.2" rx="0.5" fill="#52525B" />
+      <rect x="4.0" y="4.6" width="3.4" height="1.2" rx="0.5" fill="#52525B" />
+      <rect x="-7.4" y="-5.8" width="3.4" height="1.2" rx="0.5" fill="#52525B" />
+      <rect x="-7.4" y="4.6" width="3.4" height="1.2" rx="0.5" fill="#52525B" />
       <!-- Side mirrors -->
-      <rect x="1.6" y="-5.3" width="1.6" height="1.1" rx="0.4" fill="#D4D4D8" />
-      <rect x="1.6" y="4.2" width="1.6" height="1.1" rx="0.4" fill="#D4D4D8" />
-      <!-- Sleek body silhouette -->
-      <rect x="-8.5" y="-4.4" width="17.0" height="8.8" rx="3.2" fill="#FAFAFA" stroke="#0D1117" stroke-width="0.6" />
-      <!-- Front windshield -->
-      <polygon points="1.8,-3.1 5.0,-2.6 5.0,2.6 1.8,3.1" fill="#0D1117" />
-      <!-- Cabin roof -->
-      <rect x="-3.2" y="-2.7" width="4.7" height="5.4" rx="1.1" fill="#D4D4D8" />
-      <!-- Rear window -->
-      <polygon points="-5.8,-2.7 -3.5,-3.0 -3.5,3.0 -5.8,2.7" fill="#0D1117" />
-      <!-- Subtle monochrome headlights & tail lights -->
-      <rect x="7.3" y="-3.2" width="1.1" height="1.4" rx="0.4" fill="#FFFFFF" />
-      <rect x="7.3" y="1.8" width="1.1" height="1.4" rx="0.4" fill="#FFFFFF" />
-      <rect x="-8.4" y="-3.1" width="0.9" height="1.3" rx="0.3" fill="#71717A" />
-      <rect x="-8.4" y="1.8" width="0.9" height="1.3" rx="0.3" fill="#71717A" />
+      <rect x="2.0" y="-6.0" width="1.8" height="1.3" rx="0.4" fill="#E4E4E7" />
+      <rect x="2.0" y="4.7" width="1.8" height="1.3" rx="0.4" fill="#E4E4E7" />
+      <!-- Aerodynamic sedan body with dark separation outline -->
+      <rect x="-10.5" y="-4.8" width="21.0" height="9.6" rx="3.8" fill="#FAFAFA" stroke="#0D1117" stroke-width="1.1" />
+      <!-- Swept front windshield -->
+      <polygon points="2.2,-3.4 6.2,-2.7 6.2,2.7 2.2,3.4" fill="#0D1117" />
+      <!-- Matte silver cabin roof -->
+      <rect x="-4.0" y="-3.0" width="5.9" height="6.0" rx="1.4" fill="#D4D4D8" />
+      <!-- Swept rear glass -->
+      <polygon points="-7.2,-2.8 -4.4,-3.3 -4.4,3.3 -7.2,2.8" fill="#0D1117" />
+      <!-- Monochrome headlights & tail lights -->
+      <rect x="8.8" y="-3.5" width="1.4" height="1.6" rx="0.4" fill="#FFFFFF" />
+      <rect x="8.8" y="1.9" width="1.4" height="1.6" rx="0.4" fill="#FFFFFF" />
+      <rect x="-10.1" y="-3.4" width="1.1" height="1.5" rx="0.3" fill="#71717A" />
+      <rect x="-10.1" y="1.9" width="1.1" height="1.5" rx="0.3" fill="#71717A" />
     </g>
   </g>
 
@@ -736,6 +742,7 @@ def main() -> int:
     telemetry_svg = build_telemetry_svg(user)
 
     (out_dir / "contribution-matrix.svg").write_text(matrix_svg, encoding="utf-8")
+    (out_dir / "contribution-dispatch.svg").write_text(matrix_svg, encoding="utf-8")
     (out_dir / "github-telemetry.svg").write_text(telemetry_svg, encoding="utf-8")
 
     print(f"Generated SVGs in {out_dir.resolve()} for @{username}")
