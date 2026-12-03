@@ -2,7 +2,8 @@
 """Generate clean, matte-dark, zero-gradient GitHub telemetry SVGs.
 
 Outputs:
-  - <out_dir>/contribution-matrix.svg : 52-week obsidian contribution grid + weekly cadence chart
+  - <out_dir>/contribution-matrix.svg : 52-week obsidian contribution matrix with animated
+                                        monochrome car dispatch pickup + weekly cadence chart
   - <out_dir>/github-telemetry.svg    : GitHub overview KPIs + repository language breakdown
 
 Uses the GitHub GraphQL API via GITHUB_TOKEN (or `gh auth token` locally).
@@ -154,7 +155,6 @@ def compute_streaks(days: list[dict]) -> tuple[int, int, int]:
         else:
             run = 0
 
-    # Current streak: allow today to be 0 if yesterday was active
     current = 0
     idx = len(days) - 1
     if idx >= 0 and days[idx]["contributionCount"] == 0:
@@ -170,16 +170,231 @@ def format_number(n: int) -> str:
     return f"{n:,}"
 
 
+def _heading_deg(p0: tuple[int, int], p1: tuple[int, int]) -> int:
+    dc = p1[0] - p0[0]
+    dr = p1[1] - p0[1]
+    if dc > 0:
+        return 0
+    if dc < 0:
+        return 180
+    if dr > 0:
+        return 90
+    return -90
+
+
+def compute_car_route(weeks: list[dict]) -> list[tuple[int, int]]:
+    """Build an orthogonal city-grid route visiting every active contribution cell left-to-right."""
+    num_weeks = len(weeks)
+    raw_points: list[tuple[int, int]] = [(-1, 3)]
+    cur_c, cur_r = -1, 3
+
+    for col, week in enumerate(weeks):
+        active_rows = [
+            row
+            for row, day in enumerate(week["contributionDays"])
+            if day["contributionCount"] > 0
+        ]
+        if not active_rows:
+            continue
+
+        # Drive horizontally into this active column
+        if cur_c != col:
+            raw_points.append((col, cur_r))
+            cur_c = col
+
+        min_r = active_rows[0]
+        max_r = active_rows[-1]
+
+        if cur_r <= min_r:
+            target_order = [max_r]
+        elif cur_r >= max_r:
+            target_order = [min_r]
+        else:
+            # Entering between top and bottom active cells in this column: visit closer end first
+            if (cur_r - min_r) <= (max_r - cur_r):
+                target_order = [min_r, max_r]
+            else:
+                target_order = [max_r, min_r]
+
+        for target_r in target_order:
+            if target_r != cur_r:
+                raw_points.append((col, target_r))
+                cur_r = target_r
+
+    # Exit cleanly off the right edge of the grid
+    raw_points.append((num_weeks, cur_r))
+
+    # Deduplicate consecutive identical points and merge collinear same-direction legs
+    dedup: list[tuple[int, int]] = []
+    for pt in raw_points:
+        if not dedup or dedup[-1] != pt:
+            dedup.append(pt)
+
+    simplified: list[tuple[int, int]] = [dedup[0]]
+    for pt in dedup[1:]:
+        if len(simplified) >= 2:
+            a, b = simplified[-2], simplified[-1]
+            same_x_dir = (a[0] == b[0] == pt[0]) and ((b[1] - a[1]) * (pt[1] - b[1]) > 0)
+            same_y_dir = (a[1] == b[1] == pt[1]) and ((b[0] - a[0]) * (pt[0] - b[0]) > 0)
+            if same_x_dir or same_y_dir:
+                simplified[-1] = pt
+                continue
+        simplified.append(pt)
+
+    return simplified
+
+
+def build_car_animation(
+    weeks: list[dict],
+    grid_x: int,
+    grid_y: int,
+    cell: int,
+    stride: int,
+) -> tuple[str, str, str, dict[tuple[int, int], float], float]:
+    """Generate synchronized CSS keyframes for the top-down car, route track, and cell pickups.
+
+    Returns:
+      (car_css, route_path_d, route_css, cell_hit_times, duration_s)
+    """
+    route = compute_car_route(weeks)
+
+    def to_px(col: int, row: int) -> tuple[float, float]:
+        return (grid_x + col * stride + cell / 2.0, grid_y + row * stride + cell / 2.0)
+
+    segments: list[tuple[tuple[int, int], tuple[int, int], int, int]] = []
+    for i in range(len(route) - 1):
+        p0, p1 = route[i], route[i + 1]
+        dist_cells = abs(p1[0] - p0[0]) + abs(p1[1] - p0[1])
+        if dist_cells == 0:
+            continue
+        ang = _heading_deg(p0, p1)
+        segments.append((p0, p1, dist_cells, ang))
+
+    total_cells = sum(s[2] for s in segments) or 1
+    total_px = total_cells * stride
+    duration_s = round(max(14.0, min(28.0, total_cells * 0.17)), 1)
+
+    # Timeline layout: 0%..91% driving, 91%..95.5% pause, 95.5%..99% reset, 99%..100% ready
+    drive_end_pct = 91.0
+    num_turns = max(len(segments) - 1, 0)
+    turn_pct = min(0.28, (drive_end_pct * 0.12) / max(num_turns, 1)) if num_turns else 0.0
+    move_span_pct = drive_end_pct - turn_pct * num_turns
+
+    car_frames: list[str] = []
+    route_frames: list[str] = []
+    cell_hit_times: dict[tuple[int, int], float] = {}
+
+    cur_pct = 0.0
+    cum_px = 0.0
+
+    # Initial frame (just entering left clip edge, faded out before driving in)
+    x0, y0 = to_px(*segments[0][0])
+    ang0 = segments[0][3]
+    car_frames.append(f"0.00% {{ transform: translate({x0:.1f}px, {y0:.1f}px) rotate({ang0}deg); opacity: 0; }}")
+    route_frames.append(f"0.00% {{ stroke-dashoffset: {total_px:.1f}; opacity: 0.72; }}")
+
+    entered = False
+    for idx, (p0, p1, dist_cells, ang) in enumerate(segments):
+        seg_pct = (dist_cells / total_cells) * move_span_pct
+        seg_px = dist_cells * stride
+        t_start = cur_pct
+        t_end = cur_pct + seg_pct
+
+        # Fade car cleanly in right after entering the visible grid margin
+        if not entered:
+            fade_in_t = min(t_end, t_start + min(1.2, seg_pct * 0.6))
+            frac_in = (fade_in_t - t_start) / seg_pct if seg_pct > 0 else 0.0
+            sx0, sy0 = to_px(*p0)
+            sx1, sy1 = to_px(*p1)
+            fx = sx0 + (sx1 - sx0) * frac_in
+            fy = sy0 + (sy1 - sy0) * frac_in
+            car_frames.append(
+                f"{fade_in_t:.2f}% {{ transform: translate({fx:.1f}px, {fy:.1f}px) rotate({ang}deg); opacity: 1; }}"
+            )
+            entered = True
+
+        # Record exact pickup timestamp for every cell traversed along this straight segment
+        dc = 0 if p1[0] == p0[0] else (1 if p1[0] > p0[0] else -1)
+        dr = 0 if p1[1] == p0[1] else (1 if p1[1] > p0[1] else -1)
+        for step in range(dist_cells + 1):
+            cell_coord = (p0[0] + dc * step, p0[1] + dr * step)
+            if 0 <= cell_coord[0] < len(weeks) and 0 <= cell_coord[1] < 7:
+                if cell_coord not in cell_hit_times:
+                    cell_hit_times[cell_coord] = t_start + (step / dist_cells) * seg_pct
+
+        cum_px += seg_px
+        rem_px = max(0.0, total_px - cum_px)
+        x1, y1 = to_px(*p1)
+
+        is_last = idx == len(segments) - 1
+        if is_last:
+            # Fade smoothly out on exit leg
+            fade_out_t = max(t_start, t_end - min(1.2, seg_pct * 0.5))
+            if fade_out_t > t_start + 0.05:
+                frac_out = (fade_out_t - t_start) / seg_pct if seg_pct > 0 else 1.0
+                sx0, sy0 = to_px(*p0)
+                fx = sx0 + (x1 - sx0) * frac_out
+                fy = sy0 + (y1 - sy0) * frac_out
+                car_frames.append(
+                    f"{fade_out_t:.2f}% {{ transform: translate({fx:.1f}px, {fy:.1f}px) rotate({ang}deg); opacity: 1; }}"
+                )
+            car_frames.append(
+                f"{t_end:.2f}% {{ transform: translate({x1:.1f}px, {y1:.1f}px) rotate({ang}deg); opacity: 0; }}"
+            )
+            route_frames.append(f"{t_end:.2f}% {{ stroke-dashoffset: 0.0; opacity: 0.72; }}")
+        else:
+            next_ang = segments[idx + 1][3]
+            car_frames.append(
+                f"{t_end:.2f}% {{ transform: translate({x1:.1f}px, {y1:.1f}px) rotate({ang}deg); opacity: 1; }}"
+            )
+            route_frames.append(f"{t_end:.2f}% {{ stroke-dashoffset: {rem_px:.1f}; opacity: 0.72; }}")
+
+            t_turn_done = t_end + turn_pct
+            car_frames.append(
+                f"{t_turn_done:.2f}% {{ transform: translate({x1:.1f}px, {y1:.1f}px) rotate({next_ang}deg); opacity: 1; }}"
+            )
+            route_frames.append(f"{t_turn_done:.2f}% {{ stroke-dashoffset: {rem_px:.1f}; opacity: 0.72; }}")
+            cur_pct = t_turn_done
+            continue
+
+        cur_pct = t_end
+
+    # Hold offscreen while cells reset, then snap cleanly back to start
+    car_frames.append(f"99.50% {{ transform: translate({x1:.1f}px, {y1:.1f}px) rotate({segments[-1][3]}deg); opacity: 0; }}")
+    car_frames.append(f"100.00% {{ transform: translate({x0:.1f}px, {y0:.1f}px) rotate({ang0}deg); opacity: 0; }}")
+
+    route_frames.append("95.00% { stroke-dashoffset: 0.0; opacity: 0.72; }")
+    route_frames.append("97.80% { stroke-dashoffset: 0.0; opacity: 0; }")
+    route_frames.append(f"98.50% {{ stroke-dashoffset: {total_px:.1f}; opacity: 0; }}")
+    route_frames.append(f"100.00% {{ stroke-dashoffset: {total_px:.1f}; opacity: 0; }}")
+
+    # SVG path string for the dashed dispatch trail
+    path_parts = [f"M {x0:.1f} {y0:.1f}"]
+    for _, p1, _, _ in segments:
+        px, py = to_px(*p1)
+        path_parts.append(f"L {px:.1f} {py:.1f}")
+    route_path_d = " ".join(path_parts)
+
+    car_css = "@keyframes carDrive {\n      " + "\n      ".join(car_frames) + "\n    }"
+    route_css = (
+        f".route-track {{ stroke-dasharray: {total_px:.1f}; stroke-dashoffset: {total_px:.1f}; "
+        f"animation: routeReveal {duration_s}s linear infinite; }}\n    "
+        "@keyframes routeReveal {\n      " + "\n      ".join(route_frames) + "\n    }"
+    )
+
+    return car_css, route_path_d, route_css, cell_hit_times, duration_s
+
+
 def build_contribution_matrix_svg(user: dict) -> str:
     cal = user["contributionsCollection"]["contributionCalendar"]
-    weeks = cal["weeks"][-53:]  # Keep at most 53 weeks for uniform width
+    weeks = cal["weeks"][-53:]
     total_contributions = cal["totalContributions"]
 
     flat_days = [d for w in weeks for d in w["contributionDays"]]
     current_streak, longest_streak, active_days = compute_streaks(flat_days)
 
     width = 880
-    height = 312
+    height = 314
     grid_x = 58
     grid_y = 76
     cell = 11
@@ -187,6 +402,7 @@ def build_contribution_matrix_svg(user: dict) -> str:
     stride = cell + gap  # 15px
     num_weeks = len(weeks)
     grid_w = num_weeks * stride - gap
+    grid_h = 7 * stride - gap
 
     # Month labels across top of grid using week midpoint to avoid 1-day partial month artifacts
     month_labels: list[str] = []
@@ -207,12 +423,19 @@ def build_contribution_matrix_svg(user: dict) -> str:
                 last_label_col = col
             last_month = month_num
 
-    # Contribution squares + subtle architectural column wave on active cells
+    # Compute animated car dispatch route & pickup timestamps
+    car_css, route_path_d, route_css, cell_hit_times, duration_s = build_car_animation(
+        weeks, grid_x, grid_y, cell, stride
+    )
+
+    # Contribution squares + per-cell pickup keyframes synced to the car passing over each cell
     cells_svg: list[str] = []
+    pickup_css_rules: list[str] = []
     week_totals: list[int] = []
+    cell_idx = 0
+
     for col, week in enumerate(weeks):
         w_sum = 0
-        delay_s = round(col * 0.13, 2)
         for row, day in enumerate(week["contributionDays"]):
             cnt = day["contributionCount"]
             w_sum += cnt
@@ -220,24 +443,39 @@ def build_contribution_matrix_svg(user: dict) -> str:
             fill, stroke = LEVEL_STYLE.get(level, ("#161B22", "#21262D"))
             x = grid_x + col * stride
             y = grid_y + row * stride
-            if cnt > 0:
+            if cnt > 0 and (col, row) in cell_hit_times:
+                t_hit = cell_hit_times[(col, row)]
+                t_pre = max(0.0, t_hit - 0.55)
+                t_flash = min(94.5, t_hit + 0.15)
+                t_clear = min(95.0, t_hit + 0.95)
+                pre_sel = "0%" if t_pre <= 0.01 else f"0%,{t_pre:.2f}%"
+                cls = f"c{cell_idx}"
+                cell_idx += 1
+                pickup_css_rules.append(
+                    f"@keyframes p{cls} {{"
+                    f"{pre_sel}{{fill:{fill};stroke:{stroke};}}"
+                    f"{t_flash:.2f}%{{fill:#FAFAFA;stroke:#FAFAFA;}}"
+                    f"{t_clear:.2f}%,96.2%{{fill:#161B22;stroke:#21262D;}}"
+                    f"98.8%,100%{{fill:{fill};stroke:{stroke};}}}}"
+                    f".{cls}{{animation:p{cls} {duration_s}s linear infinite;}}"
+                )
                 cells_svg.append(
                     f'<rect x="{x}" y="{y}" width="{cell}" height="{cell}" rx="2" '
-                    f'fill="{fill}" class="active-cell" style="animation-delay:{delay_s}s">'
+                    f'fill="{fill}" stroke="{stroke}" stroke-width="0.75" class="{cls}">'
                     f"<title>{escape(day['date'])}: {cnt} contributions</title></rect>"
                 )
             else:
                 cells_svg.append(
                     f'<rect x="{x}" y="{y}" width="{cell}" height="{cell}" rx="2" '
                     f'fill="{fill}" stroke="{stroke}" stroke-width="0.75">'
-                    f"<title>{escape(day['date'])}: 0 contributions</title></rect>"
+                    f"<title>{escape(day['date'])}: {cnt} contributions</title></rect>"
                 )
         week_totals.append(w_sum)
 
     # Weekly cadence flat bar chart directly aligned under matrix columns
     max_week = max(week_totals) if week_totals else 1
     max_week_safe = max(max_week, 1)
-    bar_baseline = 274
+    bar_baseline = 276
     bar_max_h = 44
     bars_svg: list[str] = []
     for col, total in enumerate(week_totals):
@@ -262,9 +500,8 @@ def build_contribution_matrix_svg(user: dict) -> str:
             )
 
     updated_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    scan_end_x = grid_x + grid_w - 2
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="GitHub Contribution Activity for {escape(user['login'])}">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="GitHub Contribution Matrix with Monochrome Car Dispatch for {escape(user['login'])}">
   <style>
     .mono {{ font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }}
     .sans {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }}
@@ -272,21 +509,18 @@ def build_contribution_matrix_svg(user: dict) -> str:
       0%, 100% {{ opacity: 1; }}
       50% {{ opacity: 0.28; }}
     }}
-    @keyframes cellSweep {{
-      0%, 100% {{ opacity: 0.78; }}
-      14% {{ opacity: 1; }}
-      28% {{ opacity: 0.78; }}
-    }}
-    @keyframes scanLine {{
-      0% {{ transform: translateX(0px); opacity: 0; }}
-      6% {{ opacity: 0.22; }}
-      94% {{ opacity: 0.22; }}
-      100% {{ transform: translateX({scan_end_x - grid_x}px); opacity: 0; }}
-    }}
     .live-dot {{ animation: pulseDot 3s ease-in-out infinite; }}
-    .active-cell {{ animation: cellSweep 7.2s ease-in-out infinite; }}
-    .scan-bar {{ animation: scanLine 7.2s linear infinite; }}
+    .car-unit {{ transform-origin: 0px 0px; animation: carDrive {duration_s}s linear infinite; }}
+    {car_css}
+    {route_css}
+    {"".join(pickup_css_rules)}
   </style>
+
+  <defs>
+    <clipPath id="grid-clip">
+      <rect x="{grid_x - 8}" y="{grid_y - 8}" width="{grid_w + 16}" height="{grid_h + 16}" rx="4" />
+    </clipPath>
+  </defs>
 
   <!-- Flat matte obsidian panel (zero gradients, zero neon) -->
   <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="10" fill="#0D1117" stroke="#27272A" stroke-width="1" />
@@ -294,7 +528,7 @@ def build_contribution_matrix_svg(user: dict) -> str:
   <!-- Header row -->
   <circle cx="32" cy="27" r="3" fill="#FAFAFA" class="live-dot" />
   <text x="43" y="30.5" class="mono" font-size="10.5" font-weight="600" letter-spacing="1.2" fill="#FAFAFA">CONTRIBUTION MATRIX</text>
-  <text x="206" y="30.5" class="mono" font-size="10" fill="#52525B">// 52 WEEKS</text>
+  <text x="206" y="30.5" class="mono" font-size="10" fill="#52525B">// LIVE DISPATCH</text>
 
   <text x="848" y="30.5" text-anchor="end" class="mono" font-size="10.5" fill="#A1A1AA">
     <tspan fill="#FAFAFA" font-weight="600">{format_number(total_contributions)}</tspan> contributions  ·  <tspan fill="#FAFAFA" font-weight="600">{active_days}</tspan> active days  ·  <tspan fill="#FAFAFA" font-weight="600">{current_streak}d</tspan> streak  ·  <tspan fill="#FAFAFA" font-weight="600">{longest_streak}d</tspan> best
@@ -315,15 +549,40 @@ def build_contribution_matrix_svg(user: dict) -> str:
     {"".join(cells_svg)}
   </g>
 
-  <!-- Subtle architectural scanline replacing cartoon snake -->
-  <rect x="{grid_x}" y="{grid_y - 2}" width="2" height="{7 * stride}" rx="1" fill="#FAFAFA" class="scan-bar" />
+  <!-- Clipped route track & monochrome top-down car collecting contributions -->
+  <g clip-path="url(#grid-clip)">
+    <!-- Subtle dashed dispatch route revealed behind the car -->
+    <path d="{route_path_d}" fill="none" stroke="#3F3F46" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" class="route-track" />
+
+    <!-- Minimal flat monochrome top-down sedan centered at (0, 0), facing +X -->
+    <g class="car-unit">
+      <!-- Subtle flat forward headlight cone (zero gradient, zero neon) -->
+      <polygon points="8.5,-2.6 20.5,-5.8 20.5,5.8 8.5,2.6" fill="#FAFAFA" fill-opacity="0.10" />
+      <!-- Side mirrors -->
+      <rect x="1.6" y="-5.3" width="1.6" height="1.1" rx="0.4" fill="#D4D4D8" />
+      <rect x="1.6" y="4.2" width="1.6" height="1.1" rx="0.4" fill="#D4D4D8" />
+      <!-- Sleek body silhouette -->
+      <rect x="-8.5" y="-4.4" width="17.0" height="8.8" rx="3.2" fill="#FAFAFA" stroke="#0D1117" stroke-width="0.6" />
+      <!-- Front windshield -->
+      <polygon points="1.8,-3.1 5.0,-2.6 5.0,2.6 1.8,3.1" fill="#0D1117" />
+      <!-- Cabin roof -->
+      <rect x="-3.2" y="-2.7" width="4.7" height="5.4" rx="1.1" fill="#D4D4D8" />
+      <!-- Rear window -->
+      <polygon points="-5.8,-2.7 -3.5,-3.0 -3.5,3.0 -5.8,2.7" fill="#0D1117" />
+      <!-- Subtle monochrome headlights & tail lights -->
+      <rect x="7.3" y="-3.2" width="1.1" height="1.4" rx="0.4" fill="#FFFFFF" />
+      <rect x="7.3" y="1.8" width="1.1" height="1.4" rx="0.4" fill="#FFFFFF" />
+      <rect x="-8.4" y="-3.1" width="0.9" height="1.3" rx="0.3" fill="#71717A" />
+      <rect x="-8.4" y="1.8" width="0.9" height="1.3" rx="0.3" fill="#71717A" />
+    </g>
+  </g>
 
   <!-- Section divider -->
-  <line x1="28" y1="194" x2="852" y2="194" stroke="#1F242D" stroke-width="1" />
+  <line x1="28" y1="196" x2="852" y2="196" stroke="#1F242D" stroke-width="1" />
 
   <!-- Weekly commit cadence -->
-  <text x="28" y="213" class="mono" font-size="9.5" font-weight="600" letter-spacing="1" fill="#71717A">WEEKLY CADENCE</text>
-  <text x="848" y="213" text-anchor="end" class="mono" font-size="9.5" fill="#71717A">PEAK {max_week} / WK</text>
+  <text x="28" y="215" class="mono" font-size="9.5" font-weight="600" letter-spacing="1" fill="#71717A">WEEKLY CADENCE</text>
+  <text x="848" y="215" text-anchor="end" class="mono" font-size="9.5" fill="#71717A">PEAK {max_week} / WK</text>
 
   <line x1="{grid_x}" y1="{bar_baseline + 1}" x2="{grid_x + grid_w}" y2="{bar_baseline + 1}" stroke="#1F242D" stroke-width="1" />
   <g>
@@ -331,15 +590,15 @@ def build_contribution_matrix_svg(user: dict) -> str:
   </g>
 
   <!-- Footer legend -->
-  <text x="28" y="297" class="mono" font-size="9.5" fill="#52525B">SYNCED {updated_date} UTC · GITHUB GRAPHQL</text>
+  <text x="28" y="299" class="mono" font-size="9.5" fill="#52525B">SYNCED {updated_date} UTC · XLDRIV ROUTE · GITHUB GRAPHQL</text>
 
-  <text x="746" y="297" text-anchor="end" class="mono" font-size="9.5" fill="#71717A">Less</text>
-  <rect x="754" y="288.5" width="9" height="9" rx="1.5" fill="#161B22" stroke="#21262D" stroke-width="0.75" />
-  <rect x="767" y="288.5" width="9" height="9" rx="1.5" fill="#3F3F46" />
-  <rect x="780" y="288.5" width="9" height="9" rx="1.5" fill="#71717A" />
-  <rect x="793" y="288.5" width="9" height="9" rx="1.5" fill="#A1A1AA" />
-  <rect x="806" y="288.5" width="9" height="9" rx="1.5" fill="#FAFAFA" />
-  <text x="822" y="297" class="mono" font-size="9.5" fill="#71717A">More</text>
+  <text x="746" y="299" text-anchor="end" class="mono" font-size="9.5" fill="#71717A">Less</text>
+  <rect x="754" y="290.5" width="9" height="9" rx="1.5" fill="#161B22" stroke="#21262D" stroke-width="0.75" />
+  <rect x="767" y="290.5" width="9" height="9" rx="1.5" fill="#3F3F46" />
+  <rect x="780" y="290.5" width="9" height="9" rx="1.5" fill="#71717A" />
+  <rect x="793" y="290.5" width="9" height="9" rx="1.5" fill="#A1A1AA" />
+  <rect x="806" y="290.5" width="9" height="9" rx="1.5" fill="#FAFAFA" />
+  <text x="822" y="299" class="mono" font-size="9.5" fill="#71717A">More</text>
 </svg>
 """
 
@@ -356,7 +615,6 @@ def build_telemetry_svg(user: dict) -> str:
     followers = user["followers"]["totalCount"]
     total_stars = sum(r["stargazerCount"] for r in user["ownedRepos"]["nodes"])
 
-    # Aggregate language bytes across owned non-fork public repositories
     lang_bytes: dict[str, int] = {}
     for repo in user["ownedRepos"]["nodes"]:
         for edge in repo["languages"]["edges"]:
@@ -371,7 +629,6 @@ def build_telemetry_svg(user: dict) -> str:
     if other_bytes > 0:
         top_langs.append(("Other", other_bytes))
 
-    # Build flat segmented progress bar that always spans exact [bar_x, bar_x + bar_w]
     bar_x = 468
     bar_y = 60
     bar_w = 384.0
@@ -396,7 +653,6 @@ def build_telemetry_svg(user: dict) -> str:
         )
         cursor_x += seg_w + gap
 
-    # 2-column × 3-row language breakdown legend
     legend_svg: list[str] = []
     for idx, (lang_name, size) in enumerate(top_langs[:6]):
         pct = (size / total_bytes) * 100
